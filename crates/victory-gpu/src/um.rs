@@ -12,6 +12,7 @@ use crate::inplace::Placed;
 mod cpu_reservation;
 pub mod lazy;
 pub(crate) mod residency;
+pub mod vram_policy;
 pub use residency::window_on_card;
 pub(crate) use cpu_reservation::{cpu_ask, cpu_pointer};
 
@@ -197,6 +198,7 @@ struct Pool {
     vram: bool,
     paged: bool,
     card: bool,
+    kind: vram_policy::PoolKind,
     memory: u64,
     window: usize,
     bytes: u64,
@@ -375,7 +377,7 @@ pub(crate) fn gpu_at(at: u64, len: u64) -> Option<u64> {
         0 => None,
         gpu => {
             lazy::want(at as usize, len as usize);
-            residency::heat(at as usize, len as usize);
+            residency::heat_class(at as usize, len as usize, vram_policy::HeatClass::Buffer);
             Some(gpu + (at - base))
         }
     }
@@ -484,7 +486,7 @@ pub(crate) fn own(bytes: usize, card: bool) -> Option<usize> {
     if at == 0 {
         return None;
     }
-    let (id, _) = pool(bytes as u64, card, false)?;
+    let (id, _) = pool_classified(bytes as u64, card, false, vram_policy::PoolKind::Own)?;
     if !alias(id, 0, bytes, at) {
         pool_gone(id);
         return None;
@@ -512,12 +514,15 @@ fn card_memory(memory: &MemoryProperties) -> Option<(u32, u64)> {
         );
         return None;
     }
-    Some((
-        kind as u32,
+    let vf_budget = vram_policy::init_budget(reached);
+    let room = if vram_policy::enabled() {
+        vf_budget
+    } else {
         reached
             .saturating_sub(CARD_KEPT_FOR_HOST)
-            .max(CARD_FOR_TITLE_AT_LEAST),
-    ))
+            .max(CARD_FOR_TITLE_AT_LEAST)
+    };
+    Some((kind as u32, room))
 }
 
 fn load() -> Option<Um> {
@@ -841,7 +846,7 @@ impl Um {
         unsafe { (self.map2)(self.device, &info, &mut out) == 0 }
     }
 
-    fn usage(&self) -> Option<(u64, u64)> {
+    fn usage_full(&self) -> Option<(u64, u64, u64, u64)> {
         let mut usage = [0u64; 4];
         let alias = AliasInfo {
             kind: MEMORY_ALIAS_INFO_RADV,
@@ -859,7 +864,12 @@ impl Um {
             size: 0,
         };
         let mut out = std::ptr::null_mut();
-        (unsafe { (self.map2)(self.device, &info, &mut out) } == 0).then_some((usage[0], usage[1]))
+        (unsafe { (self.map2)(self.device, &info, &mut out) } == 0)
+            .then_some((usage[0], usage[1], usage[2], usage[3]))
+    }
+
+    fn usage(&self) -> Option<(u64, u64)> {
+        self.usage_full().map(|(total, used, _, _)| (total, used))
     }
 
     fn paging(&self) -> bool {
@@ -900,10 +910,12 @@ impl Um {
             let card =
                 residency::closed(id).unwrap_or(if pool.card { pool.bytes } else { 0 });
             LIVE_VRAM.fetch_sub(card, Ordering::Relaxed);
+            vram_policy::sub_tier2(pool.kind, card);
             self.paged_gone(pool.window);
         } else {
             if pool.vram {
                 LIVE_VRAM.fetch_sub(pool.bytes, Ordering::Relaxed);
+                vram_policy::sub_tier2(pool.kind, pool.bytes);
             }
             unsafe { (self.free)(self.device, pool.memory, std::ptr::null()) };
         }
@@ -913,6 +925,26 @@ impl Um {
         let Some((_, room)) = self.vram else {
             return false;
         };
+        if vram_policy::enabled() {
+            if !vram_policy::rebar() {
+                vram_policy::note_gtt_fallback(1);
+                return false;
+            }
+            let budget = vram_policy::active_budget_bytes();
+            let used = self.usage_full().map_or_else(
+                || LIVE_VRAM.load(Ordering::Relaxed),
+                |(total, used, um_card, kicks)| {
+                    vram_policy::update_kernel_usage(total, used, um_card, kicks);
+                    used
+                },
+            );
+            let reserve = 512u64 << 20;
+            if used.saturating_add(bytes) > budget.saturating_sub(reserve) {
+                vram_policy::note_gtt_fallback(1);
+                return false;
+            }
+            return true;
+        }
         if LIVE_VRAM.load(Ordering::Relaxed).saturating_add(bytes) > room {
             static LEFT: AtomicU64 = AtomicU64::new(0);
             let times = LEFT.fetch_add(1, Ordering::Relaxed) + 1;
@@ -931,6 +963,14 @@ impl Um {
 
     fn card_memory(&self, bytes: u64) -> Option<(u64, usize)> {
         let (kind, room) = self.vram?;
+        if vram_policy::enabled() {
+            if !self.card_room(bytes) {
+                return None;
+            }
+            let got = self.memory_of(bytes, kind)?;
+            LIVE_VRAM.fetch_add(bytes, Ordering::Relaxed);
+            return Some(got);
+        }
         if LIVE_VRAM.load(Ordering::Relaxed).saturating_add(bytes) > room {
             static LEFT: AtomicU64 = AtomicU64::new(0);
             let times = LEFT.fetch_add(1, Ordering::Relaxed) + 1;
@@ -1144,6 +1184,22 @@ pub fn require() {
 }
 
 pub fn pool(bytes: u64, combined: bool, paged: bool) -> Option<(u32, usize)> {
+    let kind = if combined {
+        vram_policy::PoolKind::WriteCombined
+    } else if paged {
+        vram_policy::PoolKind::PhysicalTiles
+    } else {
+        vram_policy::PoolKind::CommittedBuffers
+    };
+    pool_classified(bytes, combined, paged, kind)
+}
+
+pub fn pool_classified(
+    bytes: u64,
+    combined: bool,
+    paged: bool,
+    kind: vram_policy::PoolKind,
+) -> Option<(u32, usize)> {
     let um = get()?;
     let paged = paged && um.paging();
     let (memory, window, vram) = if paged {
@@ -1162,6 +1218,7 @@ pub fn pool(bytes: u64, combined: bool, paged: bool) -> Option<(u32, usize)> {
         memory,
         window,
         paged,
+        kind,
         bytes,
         vram: vram && !paged,
         card: vram && paged,
@@ -1175,14 +1232,18 @@ pub fn pool(bytes: u64, combined: bool, paged: bool) -> Option<(u32, usize)> {
         state.pools[id] = pool;
     }
     STATS[if vram { 1 } else { 0 }].fetch_add(bytes, Ordering::Relaxed);
+    if vram {
+        vram_policy::add_tier2(kind, bytes);
+    }
     if paged && residency::takes(id, bytes) {
-        residency::opened(id, window, bytes, vram, combined);
+        residency::opened(id, window, bytes, vram, combined, kind);
     }
     lazy::pool_opened(id, window, bytes);
     tracing::debug!(
         id,
         kb = bytes >> 10,
         vram,
+        ?kind,
         "unified memory: a pool of title memory in the card driver's own"
     );
     Some((id as u32, window))
@@ -1216,16 +1277,25 @@ pub fn pool_to_card(id: u32) -> Option<usize> {
         };
         let old = std::mem::replace(&mut pool.window, window);
         pool.card = true;
+        pool.kind = vram_policy::PoolKind::WriteCombined;
         drop(state);
         STATS[0].fetch_sub(bytes, Ordering::Relaxed);
         STATS[1].fetch_add(bytes, Ordering::Relaxed);
+        vram_policy::add_tier2(vram_policy::PoolKind::WriteCombined, bytes);
         let closed = lazy::pool_closing(id as usize);
         let tracked = residency::closed(id as usize).is_some();
         um.paged_gone(old);
         drop(closed);
         LIVE_VRAM.fetch_add(bytes, Ordering::Relaxed);
         if tracked {
-            residency::opened(id as usize, window, bytes, true, true);
+            residency::opened(
+                id as usize,
+                window,
+                bytes,
+                true,
+                true,
+                vram_policy::PoolKind::WriteCombined,
+            );
         }
         lazy::pool_opened(id as usize, window, bytes);
         tracing::info!(
@@ -1238,9 +1308,11 @@ pub fn pool_to_card(id: u32) -> Option<usize> {
     let (memory, window) = um.card_memory(bytes)?;
     let old = std::mem::replace(&mut pool.memory, memory);
     pool.vram = true;
+    pool.kind = vram_policy::PoolKind::WriteCombined;
     drop(state);
     STATS[0].fetch_sub(bytes, Ordering::Relaxed);
     STATS[1].fetch_add(bytes, Ordering::Relaxed);
+    vram_policy::add_tier2(vram_policy::PoolKind::WriteCombined, bytes);
     let closed = lazy::pool_closing(id as usize);
     unsafe { (um.free)(um.device, old, std::ptr::null()) };
     drop(closed);
@@ -1819,12 +1891,21 @@ pub(crate) fn place_for(start: u64, len: u64, window: bool) -> Option<Placed> {
     })
 }
 
-pub(crate) fn heat(at: u64, len: u64) {
-    residency::heat(at as usize, len as usize);
+pub(crate) fn heat_class(at: u64, len: u64, class: vram_policy::HeatClass) {
+    residency::heat_class(at as usize, len as usize, class);
 }
 
-pub(crate) fn heat_from(at: usize, len: usize) {
-    residency::heat(at, len.min(2 << 20));
+pub(crate) fn heat_from_class(at: usize, len: usize, class: vram_policy::HeatClass) {
+    let cap = if vram_policy::enabled() {
+        8 << 20
+    } else {
+        2 << 20
+    };
+    residency::heat_class(at, len.min(cap), class);
+}
+
+pub(crate) fn mark_texture_source(at: usize, len: usize) {
+    residency::mark_texture_source(at, len);
 }
 
 pub(crate) fn panel_counts() -> (u64, u64, u64, u64) {
@@ -1863,6 +1944,13 @@ pub(crate) fn line() -> Option<String> {
     }
     if let Some(line) = residency::reads_line() {
         tracing::info!("{line}");
+    }
+    if let Some(line) = vram_policy::stats_line(s[0], s[1]) {
+        if tracing::enabled!(tracing::Level::INFO) {
+            tracing::info!("{line}");
+        } else {
+            eprintln!("[vram-first] {line}");
+        }
     }
     // (No lock of ours is held here; the census takes the textures' table
     // alone and lets it go before the pages are looked up.)

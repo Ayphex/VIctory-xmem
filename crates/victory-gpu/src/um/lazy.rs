@@ -586,7 +586,7 @@ pub fn unbind(at: usize, len: usize) -> Option<bool> {
         if e & (BOUND | REAL) == BOUND | REAL {
             uncount(NOW_REAL);
         }
-        if e & BOUND != 0 && e & (REAL | KEPT) != 0 {
+        if e & (BOUND | HELD) == BOUND | HELD && e & (REAL | KEPT) != 0 {
             ok &= unsafe {
                 mem::VirtualFree(
                     (at + k * K64) as *mut c_void,
@@ -594,10 +594,84 @@ pub fn unbind(at: usize, len: usize) -> Option<bool> {
                     mem::MEM_RELEASE | mem::MEM_PRESERVE_PLACEHOLDER,
                 )
             } != 0;
+        } else if e & (BOUND | KEPT) == BOUND | KEPT {
+            let mut old = 0;
+            unsafe {
+                mem::VirtualProtect(
+                    (at + k * K64) as *const c_void,
+                    K64,
+                    mem::PAGE_READWRITE,
+                    &mut old,
+                );
+            }
         }
         unlock(first + k, e & (HELD | EAGER));
     }
     Some(ok)
+}
+
+/// Registers already-committed paged graphics memory (`XMemVirtualAlloc` without
+/// placeholders) in the lazy page table as `BOUND | REAL | SEEN` (without
+/// `HELD`), so `watch::retire` + `materialize` can detect CPU reads/writes
+/// during VRAM-first promotion without ever using placeholder `VirtualFree`.
+pub fn register_committed(id: u32, offset: u64, len: usize, at: usize) {
+    let aligned_len = len & !(K64 - 1);
+    if !aligned(at, aligned_len) || offset as usize & (K64 - 1) != 0 || id as usize >= POOLS {
+        return;
+    }
+    mark(at, aligned_len);
+    let first = at >> 16;
+    let base_index = offset >> 16;
+    for k in 0..(aligned_len >> 16) {
+        let page = first + k;
+        let e = lock(page);
+        if e & (BOUND | HELD | EAGER) != 0 {
+            unlock(page, e);
+            continue;
+        }
+        count(NOW_BOUND, 1);
+        count(NOW_REAL, 1);
+        count(NOW_SEEN, 1);
+        let now = BOUND | REAL | SEEN | (id as u64) << POOL | (base_index + k as u64) << INDEX;
+        unlock(page, now);
+    }
+}
+
+/// Unregisters committed paged graphics memory registered via
+/// [`register_committed`] before the backing pool is unaliased/freed.
+pub fn unregister_committed(at: usize, len: usize) {
+    let aligned_len = len & !(K64 - 1);
+    if !ACTIVE.load(Ordering::Relaxed) || !aligned(at, aligned_len) {
+        return;
+    }
+    let first = at >> 16;
+    for k in 0..(aligned_len >> 16) {
+        let page = first + k;
+        let e = lock(page);
+        if e & (BOUND | HELD) != BOUND {
+            unlock(page, e);
+            continue;
+        }
+        if e & KEPT != 0 {
+            let mut old = 0;
+            unsafe {
+                mem::VirtualProtect(
+                    (at + k * K64) as *const c_void,
+                    K64,
+                    mem::PAGE_READWRITE,
+                    &mut old,
+                );
+            }
+        }
+        uncount(NOW_BOUND);
+        if e & SEEN != 0 {
+            uncount(NOW_SEEN);
+        }
+        if e & REAL != 0 {
+            uncount(NOW_REAL);
+        }
+        unlock(page, 0);
+    }
 }
 
 fn reserve(base: usize) -> bool {

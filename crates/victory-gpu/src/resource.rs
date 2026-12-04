@@ -1784,9 +1784,17 @@ pub(crate) fn room(memory: Option<[u64; 4]>) -> bool {
         // What is kept for the render targets a world makes in its first
         // frame ([`targets_room_kept`]) counts as used.
         Some([budget, used, ..]) => {
-            used < budget / 100 * room_cap_percent()
+            let vf_budget = crate::um::vram_policy::active_budget_bytes();
+            let effective_budget = if vf_budget != 0
+                && crate::um::vram_policy::has(crate::um::vram_policy::VramClasses::TEXTURES)
+            {
+                budget.min(vf_budget)
+            } else {
+                budget
+            };
+            used < effective_budget / 100 * room_cap_percent()
                 && used.saturating_sub(crate::pool::texture_room()) + targets_room_kept()
-                    < budget / 100 * room_percent()
+                    < effective_budget / 100 * room_percent()
         }
         None => filled < WITHOUT_BUDGET,
     }

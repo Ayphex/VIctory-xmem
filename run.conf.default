@@ -236,6 +236,28 @@ VICTORY_PAGES_SEEN=
 # label: Compact texture memory
 VICTORY_POOL_MOVE=
 
+# Experimental VRAM-first residency for ReBAR GPUs (0: exact baseline).
+# label: VRAM-first residency
+VICTORY_VRAM_FIRST=0
+
+# VRAM cap in MiB when VICTORY_VRAM_FIRST=1 (unset: auto with ~2.5 GiB headroom).
+# choices: 10240|12288|13500|13808|14000
+# label: VRAM-first budget (MiB)
+VICTORY_VRAM_BUDGET_MB=
+
+# Classes enabled under VICTORY_VRAM_FIRST=1 (tiles,textures,rt,bvh,buffers or hex mask).
+# choices: all|tiles,buffers|buffers,bvh|tiles,textures,rt,bvh,buffers
+# label: VRAM-first classes
+VICTORY_VRAM_CLASSES=
+
+# Direct ReBAR CPU-visible VRAM pools (1) vs GTT-origin SDMA-migrated VRAM (0).
+# label: VRAM-first direct ReBAR
+VICTORY_VRAM_REBAR=1
+
+# Periodic VRAM-first tier/class telemetry and HUD fallback/demotion counters.
+# label: VRAM-first telemetry
+VICTORY_VRAM_STATS=0
+
 # How title memory on the card is read: 0 by the CPU itself, 1 by the card's
 # copies; unset, by copies only where the CPU reads it under 1000 MB/s.
 # label: Video memory read mode

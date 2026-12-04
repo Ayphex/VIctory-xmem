@@ -786,14 +786,14 @@ impl Memory {
             return;
         }
         let len = VIEW;
-        crate::um::heat(address, len);
+        crate::um::heat_class(address, len, crate::um::vram_policy::HeatClass::Bvh);
         self.walked.insert(address, Walked { len, frame, built });
         self.walked_order.push(address);
     }
 
     fn warm(&mut self) {
         for (&address, packed) in &self.packed {
-            crate::um::heat(address, packed.len);
+            crate::um::heat_class(address, packed.len, crate::um::vram_policy::HeatClass::Bvh);
         }
         for _ in 0..self.walked_order.len().div_ceil(SWEEP) {
             self.walked_sweep = (self.walked_sweep + 1) % self.walked_order.len();
@@ -821,7 +821,7 @@ impl Memory {
             }
         }
         for (&address, walked) in &self.walked {
-            crate::um::heat(address, walked.len);
+            crate::um::heat_class(address, walked.len, crate::um::vram_policy::HeatClass::Bvh);
         }
     }
 

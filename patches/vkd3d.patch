@@ -63,3 +63,65 @@ index 08b9e26..9b25f15 100644
              {
                  VkDeviceSize useable_size =
                      device->device_info.descriptor_heap_properties.maxResourceHeapSize -
+diff --git a/libs/vkd3d/resource.c b/libs/vkd3d/resource.c
+index 39e4b0b..49032ae 100644
+--- a/libs/vkd3d/resource.c
++++ b/libs/vkd3d/resource.c
+@@ -11064,6 +11064,20 @@ static bool vkd3d_memory_info_decide_hvv_usage(
+     }
+ }
+ 
++static bool victory_vram_first_enabled(void)
++{
++    char env[16];
++    return vkd3d_get_env_var("VICTORY_VRAM_FIRST", env, sizeof(env)) &&
++            (strcmp(env, "1") == 0 || strcmp(env, "true") == 0 || strcmp(env, "on") == 0);
++}
++
++static bool victory_vram_rebar_disabled(void)
++{
++    char env[16];
++    return vkd3d_get_env_var("VICTORY_VRAM_REBAR", env, sizeof(env)) &&
++            (strcmp(env, "0") == 0 || strcmp(env, "false") == 0 || strcmp(env, "off") == 0);
++}
++
+ static VkMemoryPropertyFlags vkd3d_memory_info_upload_hvv_memory_properties(
+         const struct vkd3d_memory_topology *topology, const struct d3d12_device *device, bool is_hvv_use_allowed)
+ {
+@@ -11075,7 +11089,8 @@ static VkMemoryPropertyFlags vkd3d_memory_info_upload_hvv_memory_properties(
+                 VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+     }
+ 
+-    if (VKD3D_CONFIG_FLAG_IS_SET(NO_UPLOAD_HVV))
++    if (VKD3D_CONFIG_FLAG_IS_SET(NO_UPLOAD_HVV) ||
++            (victory_vram_first_enabled() && victory_vram_rebar_disabled()))
+     {
+         INFO("Topology: Forcing HOST_COHERENT for UPLOAD heap.\n");
+         return VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+@@ -11166,6 +11181,26 @@ static void vkd3d_memory_info_init_budgets(struct vkd3d_memory_info *info,
+              * All ReBAR enabled memory types share the same budget. */
+             info->rebar_budget_mask |= 1u << i;
+             info->rebar_budget = device->memory_properties.memoryHeaps[heap_index].size / 16;
++            if (victory_vram_first_enabled() && !victory_vram_rebar_disabled())
++            {
++                VkDeviceSize expanded = device->memory_properties.memoryHeaps[heap_index].size / 4;
++                VkDeviceSize cap = 3072ull << 20;
++                char budget_env[32];
++                if (vkd3d_get_env_var("VICTORY_VRAM_BUDGET_MB", budget_env, sizeof(budget_env)))
++                {
++                    unsigned long long mb = strtoull(budget_env, NULL, 10);
++                    if (mb >= 1024)
++                    {
++                        VkDeviceSize quarter = (VkDeviceSize)(mb << 20) / 4;
++                        if (quarter < cap)
++                            cap = quarter;
++                    }
++                }
++                if (expanded > cap)
++                    expanded = cap;
++                if (expanded > info->rebar_budget)
++                    info->rebar_budget = expanded;
++            }
+             info->rebar_current = 0;
+         }
+     }

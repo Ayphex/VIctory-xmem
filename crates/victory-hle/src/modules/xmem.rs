@@ -237,7 +237,15 @@ fn combined_at(at: usize) -> bool {
 }
 
 fn back(at: usize, size: usize, combined: bool) {
-    let Some((id, _)) = victory_gpu::um::pool(size as u64, combined, combined) else {
+    use victory_gpu::um::vram_policy::{self, PoolKind, VramClasses};
+    let paged_buffers = !combined && vram_policy::has(VramClasses::BUFFERS);
+    let paged = combined || paged_buffers;
+    let kind = if combined {
+        PoolKind::WriteCombined
+    } else {
+        PoolKind::CommittedBuffers
+    };
+    let Some((id, _)) = victory_gpu::um::pool_classified(size as u64, combined, paged, kind) else {
         tracing::warn!(
             at = format_args!("{at:#x}"),
             size,
@@ -256,6 +264,9 @@ fn back(at: usize, size: usize, combined: bool) {
         victory_gpu::um::refuse();
         return;
     }
+    if paged_buffers {
+        victory_gpu::um::lazy::register_committed(id, 0, size, at);
+    }
     unsafe { ResetWriteWatch(at as *const c_void, size) };
     BACKED
         .lock()
@@ -267,6 +278,7 @@ fn unback(at: usize) {
     let Some((size, id)) = BACKED.lock().unwrap_or_else(|e| e.into_inner()).remove(&at) else {
         return;
     };
+    victory_gpu::um::lazy::unregister_committed(at, size);
     victory_gpu::um::unalias(at, size);
     victory_gpu::um::pool_gone(id);
 }
@@ -638,7 +650,12 @@ pub(crate) extern "system" fn XMemAllocatePhysicalPages(
     let Some(size) = n.checked_mul(PAGE).filter(|&s| s > 0) else {
         return 0;
     };
-    let Some((id, window)) = victory_gpu::um::pool(size as u64, false, true) else {
+    let Some((id, window)) = victory_gpu::um::pool_classified(
+        size as u64,
+        false,
+        true,
+        victory_gpu::um::vram_policy::PoolKind::PhysicalTiles,
+    ) else {
         victory_gpu::um::refuse();
         tracing::warn!(
             mb = size >> 20,

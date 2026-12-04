@@ -2724,7 +2724,7 @@ impl State {
                 continue;
             };
             crate::um::lazy::want(table as usize, bytes as usize);
-            crate::um::heat(table, bytes);
+            crate::um::heat_class(table, bytes, crate::um::vram_policy::HeatClass::Buffer);
             made.push((
                 group.slot,
                 self.scan(list, c, group, table, direct as u32, compute),
@@ -2791,7 +2791,7 @@ impl State {
                 && crate::um::residency::fresh(u64::from(words[2]) << 32 | u64::from(words[1]))
                 && let Some((start, len)) = crate::records::place(at)
             {
-                crate::um::heat(start, len);
+                crate::um::heat_class(start, len, crate::um::vram_policy::HeatClass::Buffer);
             }
             if words[3] & BUFFER != 0 && words[3] & SLOT == 0 {
                 let written = match kind {

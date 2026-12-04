@@ -189,14 +189,20 @@ unsafe impl Sync for Table {}
 
 impl Table {
     fn new(bytes: usize, name: &'static str, said: &'static str) -> Option<Table> {
-        let card = Some(crate::um::own(bytes, true)).flatten().and_then(|at| {
-            let (buffer, offset) = crate::um::mirror_at(at as u64, bytes as u64)?;
-            Some(Table {
-                buffer,
-                offset,
-                data: at,
-            })
-        });
+        let want_card = !crate::um::vram_policy::enabled()
+            || (crate::um::vram_policy::rebar()
+                && crate::um::vram_policy::has(crate::um::vram_policy::VramClasses::BUFFERS));
+        let card = want_card
+            .then(|| crate::um::own(bytes, true))
+            .flatten()
+            .and_then(|at| {
+                let (buffer, offset) = crate::um::mirror_at(at as u64, bytes as u64)?;
+                Some(Table {
+                    buffer,
+                    offset,
+                    data: at,
+                })
+            });
         let table = match card {
             Some(table) => table,
             None => {

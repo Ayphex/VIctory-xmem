@@ -846,6 +846,7 @@ struct Snapshot {
     um_vram: u64,
     um_inplace: u64,
     um_refused: u64,
+    vram_stats: crate::um::vram_policy::TelemetrySnapshot,
     private_bytes: u64,
     working_bytes: u64,
     sys_total: u64,
@@ -1346,13 +1347,28 @@ impl GdiSurface {
             &format!("{:.1} ms/f", s.c[4] / 1e3),
             ms_col(s.c[4] / 1e3 * 1.4),
         );
+        let xmem_text = if s.vram_stats.enabled || crate::um::vram_policy::stats_enabled() {
+            format!(
+                "V {:.1}G R {:.1}G fb:{} d:{}",
+                gb(s.um_vram),
+                gb(s.um_ram),
+                count(s.vram_stats.gtt_fallbacks),
+                count(s.vram_stats.cpu_read_demotions),
+            )
+        } else {
+            format!("V {:.1} GB  R {:.1} GB", gb(s.um_vram), gb(s.um_ram))
+        };
         self.kv(
             c1,
             r(11),
             col_w,
             "xmem pool",
-            &format!("V {:.1} GB  R {:.1} GB", gb(s.um_vram), gb(s.um_ram)),
-            COL_GREEN,
+            &xmem_text,
+            if s.vram_stats.enabled && s.vram_stats.cpu_read_demotions > 5000 {
+                COL_AMBER
+            } else {
+                COL_GREEN
+            },
         );
         self.text(
             self.font_reg,
@@ -2161,12 +2177,22 @@ impl Panel {
         let tex_staging = crate::texture::live_staging_bytes();
         let host_lists_alive = super::ALIVE[0].load(Ordering::Relaxed);
         let (um_ram, um_vram, um_inplace, um_refused) = crate::um::panel_counts();
+        let vram_stats = crate::um::vram_policy::snapshot();
         let adapter = self.adapter.get_or_insert_with(|| gpu_name(host)).clone();
 
-        let mode_tag = if crate::pipeline::builder_runs() {
-            "xmem RT".to_owned()
+        let base_tag = if crate::pipeline::builder_runs() {
+            "xmem RT"
         } else {
-            "xmem".to_owned()
+            "xmem"
+        };
+        let mode_tag = if vram_stats.enabled {
+            if vram_stats.rebar {
+                format!("{base_tag} VF")
+            } else {
+                format!("{base_tag} VF-SDMA")
+            }
+        } else {
+            base_tag.to_owned()
         };
         let upscaler = upscaler();
 
@@ -2216,6 +2242,7 @@ impl Panel {
             um_vram,
             um_inplace,
             um_refused,
+            vram_stats,
             private_bytes,
             working_bytes,
             sys_total,
@@ -2466,6 +2493,7 @@ mod tests {
             um_vram: g(if stress { 12.3 } else { 2.3 }),
             um_inplace: if stress { 148_211 } else { 21_914 },
             um_refused: if stress { 2390 } else { 37 },
+            vram_stats: Default::default(),
             private_bytes: g(if stress { 22.6 } else { 3.23 }),
             working_bytes: g(if stress { 24.1 } else { 3.29 }),
             sys_total: g(if stress { 62.7 } else { 30.4 }),

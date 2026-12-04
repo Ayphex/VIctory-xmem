@@ -2413,7 +2413,7 @@ impl Deferred {
         }
         if shadow.in_place() {
             crate::um::lazy::want(address, len);
-            crate::um::heat_from(address, len);
+            crate::um::heat_from_class(address, len, crate::um::vram_policy::HeatClass::Buffer);
             self.hold_placed(shadow.clone());
             return;
         }
@@ -5966,7 +5966,7 @@ impl HostList {
     pub(crate) fn defer_page_write(&self, at: usize, len: usize) {
         if len != 0 {
             crate::um::lazy::want(at, len);
-            crate::um::heat_from(at, len);
+            crate::um::heat_from_class(at, len, crate::um::vram_policy::HeatClass::Buffer);
             self.deferred().page_writes.add(at, len);
         }
     }
@@ -5984,7 +5984,7 @@ impl HostList {
         let key = (std::sync::Arc::as_ptr(shadow) as usize, address, len);
         if deferred.gpu_written.insert(key) {
             crate::um::lazy::want(address, len);
-            crate::um::heat_from(address, len);
+            crate::um::heat_from_class(address, len, crate::um::vram_policy::HeatClass::Buffer);
             deferred.placed_writes.push((address, address + len));
         }
     }
@@ -7540,6 +7540,12 @@ impl Host {
     }
 
     pub(crate) fn upload_buffer(&self, size: u64) -> Option<(ID3D12Resource, *mut u8)> {
+        if crate::um::vram_policy::enabled() && !crate::um::vram_policy::rebar() {
+            crate::um::vram_policy::note_rebar_upload_bypassed();
+            if let Some(b) = self.upload_in(size, true) {
+                return Some(b);
+            }
+        }
         self.upload_in(size, false)
     }
 
