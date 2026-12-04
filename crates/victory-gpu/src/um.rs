@@ -931,15 +931,20 @@ impl Um {
                 return false;
             }
             let budget = vram_policy::active_budget_bytes();
-            let used = self.usage_full().map_or_else(
-                || LIVE_VRAM.load(Ordering::Relaxed),
+            let (total, used) = self.usage_full().map_or_else(
+                || (0, LIVE_VRAM.load(Ordering::Relaxed)),
                 |(total, used, um_card, kicks)| {
                     vram_policy::update_kernel_usage(total, used, um_card, kicks);
-                    used
+                    (total, used)
                 },
             );
             let reserve = 512u64 << 20;
-            if used.saturating_add(bytes) > budget.saturating_sub(reserve) {
+            let effective_cap = if total != 0 {
+                budget.min(total)
+            } else {
+                budget
+            };
+            if used.saturating_add(bytes) > effective_cap.saturating_sub(reserve) {
                 vram_policy::note_gtt_fallback(1);
                 return false;
             }
@@ -1276,17 +1281,24 @@ pub fn pool_to_card(id: u32) -> Option<usize> {
             return None;
         };
         let old = std::mem::replace(&mut pool.window, window);
+        let old_kind = pool.kind;
         pool.card = true;
         pool.kind = vram_policy::PoolKind::WriteCombined;
         drop(state);
-        STATS[0].fetch_sub(bytes, Ordering::Relaxed);
-        STATS[1].fetch_add(bytes, Ordering::Relaxed);
-        vram_policy::add_tier2(vram_policy::PoolKind::WriteCombined, bytes);
         let closed = lazy::pool_closing(id as usize);
-        let tracked = residency::closed(id as usize).is_some();
+        let prev_card = residency::closed(id as usize);
+        let tracked = prev_card.is_some();
+        let prev_on_card = prev_card.unwrap_or(0);
+        if prev_on_card != 0 {
+            vram_policy::sub_tier2(old_kind, prev_on_card);
+        }
+        let added = bytes.saturating_sub(prev_on_card);
+        STATS[0].fetch_sub(added, Ordering::Relaxed);
+        STATS[1].fetch_add(added, Ordering::Relaxed);
+        vram_policy::add_tier2(vram_policy::PoolKind::WriteCombined, bytes);
         um.paged_gone(old);
         drop(closed);
-        LIVE_VRAM.fetch_add(bytes, Ordering::Relaxed);
+        LIVE_VRAM.fetch_add(added, Ordering::Relaxed);
         if tracked {
             residency::opened(
                 id as usize,

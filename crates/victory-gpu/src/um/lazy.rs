@@ -575,6 +575,7 @@ pub fn unbind(at: usize, len: usize) -> Option<bool> {
         return None;
     }
     let mut ok = super::unalias(at, len);
+    let committed_paged = super::vram_policy::has(super::vram_policy::VramClasses::BUFFERS);
     for (k, &e) in was.iter().enumerate() {
         if e & BOUND != 0 {
             uncount(NOW_BOUND);
@@ -586,7 +587,7 @@ pub fn unbind(at: usize, len: usize) -> Option<bool> {
         if e & (BOUND | REAL) == BOUND | REAL {
             uncount(NOW_REAL);
         }
-        if e & (BOUND | HELD) == BOUND | HELD && e & (REAL | KEPT) != 0 {
+        if e & BOUND != 0 && (!committed_paged || e & HELD != 0) && e & (REAL | KEPT) != 0 {
             ok &= unsafe {
                 mem::VirtualFree(
                     (at + k * K64) as *mut c_void,
@@ -594,7 +595,7 @@ pub fn unbind(at: usize, len: usize) -> Option<bool> {
                     mem::MEM_RELEASE | mem::MEM_PRESERVE_PLACEHOLDER,
                 )
             } != 0;
-        } else if e & (BOUND | KEPT) == BOUND | KEPT {
+        } else if committed_paged && e & (BOUND | KEPT) == BOUND | KEPT {
             let mut old = 0;
             unsafe {
                 mem::VirtualProtect(

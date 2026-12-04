@@ -177,6 +177,7 @@ unsafe fn through(dst: *mut u8, src: *const u8, len: usize) -> bool {
         if told {
             wrote_through(n);
             crate::watch::written_through(dst as usize + done, n);
+            crate::um::residency::wrote_through(dst as usize + done, n);
         }
         done += n;
     }

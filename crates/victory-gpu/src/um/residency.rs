@@ -209,6 +209,7 @@ fn next_budget(pages: usize, maximum: usize, move_us: u64, interval_us: u64) -> 
 const CLASS_TILE: u8 = 1;
 const CLASS_BUF: u8 = 2;
 const CLASS_BVH: u8 = 4;
+const TAINT_STICKY: u8 = u8::MAX;
 
 struct Paged {
     window: usize,
@@ -220,6 +221,8 @@ struct Paged {
     hits: Box<[AtomicU8]>,
     flags: Box<[AtomicU8]>,
     quiet: Box<[AtomicU8]>,
+    taint: Box<[AtomicU8]>,
+    quiesce: Box<[AtomicU8]>,
     class: Box<[AtomicU8]>,
     promoted: Box<[AtomicU64]>,
     views: Box<[AtomicU32]>,
@@ -308,6 +311,8 @@ pub(super) fn opened(
             .map(|_| AtomicU8::new(if card { ON_CARD } else { 0 }))
             .collect(),
         quiet: bytes_of(pages),
+        taint: bytes_of(pages),
+        quiesce: bytes_of(pages),
         class: bytes_of(pages),
         promoted: (0..pages).map(|_| AtomicU64::new(0)).collect(),
         views: (0..pages * VIEWS).map(|_| AtomicU32::new(0)).collect(),
@@ -338,6 +343,14 @@ pub(super) fn closed(id: usize) -> Option<u64> {
         .unwrap_or_else(|e| e.into_inner())
         .get_mut(id)
         .and_then(Option::take)?;
+    if paged.kind == vram_policy::PoolKind::PhysicalTiles {
+        let tainted = paged
+            .taint
+            .iter()
+            .filter(|t| t.swap(0, Ordering::AcqRel) != 0)
+            .count() as u64;
+        vram_policy::dec_tainted_tile_ranges(tainted);
+    }
     Some(
         (0..paged.pages())
             .filter(|&index| paged.flags[index].load(Ordering::Acquire) & ON_CARD != 0)
@@ -352,15 +365,108 @@ pub(super) fn combined(id: usize) {
     }
 }
 
+fn backoff_probation(strike: u8) -> Option<u8> {
+    match strike {
+        1 => Some(10),
+        2 => Some(40),
+        3 => Some(160),
+        _ => None,
+    }
+}
+
+fn is_tile_sticky_tainted(paged: &Paged, index: usize) -> bool {
+    paged.kind == vram_policy::PoolKind::PhysicalTiles
+        && paged.taint[index].load(Ordering::Relaxed) == TAINT_STICKY
+}
+
+fn reset_quiesce(paged: &Paged, index: usize) {
+    if paged.quiesce[index].load(Ordering::Relaxed) != 0 {
+        paged.quiesce[index].store(0, Ordering::Relaxed);
+    }
+}
+
+fn advance_quiesce(paged: &Paged, index: usize, threshold: u8) -> bool {
+    let q = paged.quiesce[index]
+        .load(Ordering::Relaxed)
+        .saturating_add(1);
+    paged.quiesce[index].store(q, Ordering::Relaxed);
+    q >= threshold
+}
+
+/// Clears per-page taint, quiescence, and stale strike/class state when a
+/// `PhysicalTiles` page is fully unmapped or freshly mapped at a new virtual
+/// address so recycled pages never inherit stale taints.
+fn clear_tile_state(paged: &Paged, index: usize) {
+    paged.quiesce[index].store(0, Ordering::Relaxed);
+    if paged.taint[index].swap(0, Ordering::AcqRel) != 0 {
+        vram_policy::dec_tainted_tile_ranges(1);
+    }
+    paged.flags[index].fetch_and(ON_CARD, Ordering::AcqRel);
+    paged.quiet[index].store(0, Ordering::Relaxed);
+    paged.class[index].store(0, Ordering::Relaxed);
+    paged.hits[index].store(0, Ordering::Relaxed);
+    paged.age[index].store(u8::MAX, Ordering::Relaxed);
+}
+
+/// Records a `cpu_read_demotion` on a `PhysicalTiles` page according to
+/// `mode`. Returns `true` if handled by tile taint/backoff policy, or `false`
+/// to fall back to legacy [`strike`].
+fn record_tile_demotion(paged: &Paged, index: usize, mode: vram_policy::TileTaintMode) -> bool {
+    if paged.kind != vram_policy::PoolKind::PhysicalTiles {
+        return false;
+    }
+    paged.quiesce[index].store(0, Ordering::Relaxed);
+    match mode {
+        vram_policy::TileTaintMode::Off => false,
+        vram_policy::TileTaintMode::Sticky => {
+            if paged.taint[index].swap(TAINT_STICKY, Ordering::AcqRel) == 0 {
+                vram_policy::inc_tainted_tile_ranges(1);
+            }
+            paged.flags[index].fetch_and(!(RETIRED | TOUCHED), Ordering::AcqRel);
+            paged.quiet[index].store(0, Ordering::Relaxed);
+            count(STRUCK, 1);
+            true
+        }
+        vram_policy::TileTaintMode::Backoff => {
+            let prev = paged.taint[index].load(Ordering::Acquire);
+            let next = match prev {
+                0..=2 => prev + 1,
+                _ => TAINT_STICKY,
+            };
+            paged.taint[index].store(next, Ordering::Release);
+            if prev == 0 {
+                vram_policy::inc_tainted_tile_ranges(1);
+            }
+            paged.flags[index].fetch_and(!(RETIRED | TOUCHED), Ordering::AcqRel);
+            if let Some(wait) = backoff_probation(next) {
+                paged.quiet[index].store(wait, Ordering::Release);
+            } else {
+                paged.quiet[index].store(0, Ordering::Relaxed);
+            }
+            count(STRUCK, 1);
+            true
+        }
+    }
+}
+
 pub(super) fn shown(id: usize, offset: u64, len: usize, at: usize) {
     let Some(paged) = pool(id) else {
         return;
     };
+    let track_tiles =
+        vram_policy::enabled() && paged.kind == vram_policy::PoolKind::PhysicalTiles;
     let first = (offset / K64 as u64) as usize;
     for k in 0..len.div_ceil(K64) {
         let (index, page) = (first + k, (at >> 16) + k);
         if index >= paged.pages() || page >= PAGES {
             break;
+        }
+        if track_tiles {
+            if paged.views_of(index).next().is_none() {
+                clear_tile_state(&paged, index);
+            } else {
+                reset_quiesce(&paged, index);
+            }
         }
         FORWARD[page].store(((id as u32 + 1) << 24) | index as u32, Ordering::Release);
         let slots = &paged.views[index * VIEWS..(index + 1) * VIEWS];
@@ -383,6 +489,10 @@ pub(super) fn shown(id: usize, offset: u64, len: usize, at: usize) {
 
 pub(super) fn hidden(id: usize, offset: u64, len: usize, at: usize) {
     let paged = pool(id);
+    let track_tiles = vram_policy::enabled()
+        && paged
+            .as_ref()
+            .is_some_and(|p| p.kind == vram_policy::PoolKind::PhysicalTiles);
     let first = (offset / K64 as u64) as usize;
     for k in 0..len.div_ceil(K64) {
         let (index, page) = (first + k, (at >> 16) + k);
@@ -391,15 +501,20 @@ pub(super) fn hidden(id: usize, offset: u64, len: usize, at: usize) {
         }
         let word = ((id as u32 + 1) << 24) | index as u32;
         let _ = FORWARD[page].compare_exchange(word, 0, Ordering::AcqRel, Ordering::Acquire);
-        let bit = 1u64 << (page % 64);
-        if TEX_SOURCE[page / 64].load(Ordering::Relaxed) & bit != 0 {
-            TEX_SOURCE[page / 64].fetch_and(!bit, Ordering::Relaxed);
+        if vram_policy::has(vram_policy::VramClasses::TEXTURES) {
+            let bit = 1u64 << (page % 64);
+            if TEX_SOURCE[page / 64].load(Ordering::Relaxed) & bit != 0 {
+                TEX_SOURCE[page / 64].fetch_and(!bit, Ordering::Relaxed);
+            }
         }
         let Some(paged) = paged.as_ref().filter(|p| index < p.pages()) else {
             continue;
         };
         for slot in &paged.views[index * VIEWS..(index + 1) * VIEWS] {
             let _ = slot.compare_exchange(page as u32, 0, Ordering::AcqRel, Ordering::Acquire);
+        }
+        if track_tiles && paged.views_of(index).next().is_none() {
+            clear_tile_state(paged, index);
         }
     }
     mark_vram(at, len, false);
@@ -467,16 +582,12 @@ fn page_class_allowed(paged: &Paged, index: usize) -> bool {
     if cls & CLASS_BVH != 0 && vram_policy::has(VramClasses::BVH) {
         return true;
     }
-    if cls & CLASS_BUF != 0 && vram_policy::has(VramClasses::BUFFERS) {
-        return true;
-    }
     match paged.kind {
         PoolKind::PhysicalTiles => vram_policy::has(VramClasses::TILES),
-        PoolKind::CommittedBuffers => vram_policy::has(VramClasses::BUFFERS),
+        PoolKind::CommittedBuffers | PoolKind::Own => vram_policy::has(VramClasses::BUFFERS),
         PoolKind::WriteCombined => {
             vram_policy::has(VramClasses::BUFFERS) || vram_policy::has(VramClasses::TILES)
         }
-        PoolKind::Own => vram_policy::has(VramClasses::BUFFERS),
     }
 }
 
@@ -484,12 +595,12 @@ fn page_heat_class(paged: &Paged, index: usize) -> vram_policy::HeatClass {
     let cls = paged.class[index].load(Ordering::Relaxed);
     if cls & CLASS_BVH != 0 {
         vram_policy::HeatClass::Bvh
-    } else if cls & CLASS_BUF != 0
-        || matches!(
-            paged.kind,
-            vram_policy::PoolKind::CommittedBuffers | vram_policy::PoolKind::Own
-        )
-    {
+    } else if matches!(
+        paged.kind,
+        vram_policy::PoolKind::CommittedBuffers
+            | vram_policy::PoolKind::Own
+            | vram_policy::PoolKind::WriteCombined
+    ) {
         vram_policy::HeatClass::Buffer
     } else {
         vram_policy::HeatClass::Tile
@@ -596,6 +707,9 @@ pub(super) fn touched(at: usize) {
     if paged.combined.load(Ordering::Relaxed) {
         return;
     }
+    if vram_policy::enabled() && paged.kind == vram_policy::PoolKind::PhysicalTiles {
+        reset_quiesce(&paged, index);
+    }
     let flags = paged.flags[index].load(Ordering::Acquire);
     if flags & (ON_CARD | RETIRED) == 0 {
         return;
@@ -621,6 +735,7 @@ pub(crate) fn read_through(at: usize, len: usize) {
     if len < READ || !ACTIVE.load(Ordering::Relaxed) || at >= SPACE.1 {
         return;
     }
+    let vram_first = vram_policy::enabled();
     let end = at.saturating_add(len).min(SPACE.1);
     let mut held: Option<(usize, Arc<Paged>)> = None;
     for page in at >> 16..end.div_ceil(K64) {
@@ -633,8 +748,36 @@ pub(crate) fn read_through(at: usize, len: usize) {
         let Some((_, paged)) = held.as_ref().filter(|(_, p)| index < p.pages()) else {
             continue;
         };
+        if vram_first && paged.kind == vram_policy::PoolKind::PhysicalTiles {
+            reset_quiesce(paged, index);
+        }
         if paged.flags[index].load(Ordering::Relaxed) & (ON_CARD | TOUCHED) == ON_CARD {
             paged.flags[index].fetch_or(TOUCHED, Ordering::AcqRel);
+        }
+    }
+}
+
+/// Resets the write-quiescence countdown for `PhysicalTiles` pages written
+/// through a pool window (`safecopy::through`) so actively populated streaming
+/// tiles are not promoted prematurely.
+pub(crate) fn wrote_through(at: usize, len: usize) {
+    if !vram_policy::enabled() || len == 0 || !ACTIVE.load(Ordering::Relaxed) || at >= SPACE.1 {
+        return;
+    }
+    let end = at.saturating_add(len).min(SPACE.1);
+    let mut held: Option<(usize, Arc<Paged>)> = None;
+    for page in at >> 16..end.div_ceil(K64) {
+        let Some((id, index)) = forward(page) else {
+            continue;
+        };
+        if held.as_ref().is_none_or(|(of, _)| *of != id) {
+            held = pool(id).map(|paged| (id, paged));
+        }
+        let Some((_, paged)) = held.as_ref().filter(|(_, p)| index < p.pages()) else {
+            continue;
+        };
+        if paged.kind == vram_policy::PoolKind::PhysicalTiles {
+            reset_quiesce(paged, index);
         }
     }
 }
@@ -686,6 +829,27 @@ fn runs(mut moves: Vec<Move>, most: usize) -> Vec<(usize, usize, usize)> {
         }
     }
     runs
+}
+
+/// Applies the per-tick quiescent tile promotion cap (`cap_pages`), available
+/// VRAM headroom (`space_pages`), and remaining pass budget, returning
+/// `(coalesced_runs, deferred_pages)`.
+fn plan_quiescent_promotions(
+    quiescent: Vec<Move>,
+    cap_pages: usize,
+    space_pages: usize,
+    remaining: &mut usize,
+) -> (Vec<(usize, usize, usize)>, usize) {
+    let total = quiescent.len();
+    let limit = cap_pages.min(space_pages).min(*remaining);
+    if limit == 0 || total == 0 {
+        return (Vec::new(), total);
+    }
+    let deferred = total.saturating_sub(limit);
+    let planned = runs(quiescent, limit);
+    let pages: usize = planned.iter().map(|r| r.2).sum();
+    *remaining = remaining.saturating_sub(pages);
+    (planned, deferred)
 }
 
 fn govern() {
@@ -818,30 +982,41 @@ fn tick(ticks: u64, budget: &mut usize) {
     // descriptors, records, mirrors, ranges of 64 MiB and more that `heat`
     // leaves out) and the CPU never touched; they go up after the warm ones.
     let mut seen: Vec<Move> = Vec::new();
+    // Under VRAM-first, untainted `PhysicalTiles` pages that have remained
+    // CPU-write-quiet and CPU-read-quiet for `VICTORY_TILE_QUIESCE_TICKS` are
+    // promoted at a paced per-tick cap (`VICTORY_TILE_PROMOTE_CAP_MB`).
+    let mut quiescent: Vec<Move> = Vec::new();
     let pressed = if vram_first {
         used >= vf_budget.saturating_sub(VF_LOW) || free < LOW
     } else {
         free < LOW || live > room
     };
     let pass = ticks.is_multiple_of(wave());
+    if pass && (vram_first || vram_policy::stats_enabled()) {
+        vram_policy::sample_tile_vram();
+    }
+    let taint_mode = vram_policy::tile_taint_mode();
+    let quiesce_ticks = vram_policy::tile_quiesce_ticks();
     // Only promote unheated `seen` pages when explicitly requested via
-    // `VICTORY_SEEN_MOVES=1`. Speculatively promoting unheated streaming tiles
-    // before the CPU finishes populating them causes heavy synchronous
-    // `cpu_read_demotions` page-fault stalls (hurting 1% lows).
+    // `VICTORY_PAGES_SEEN=1`. Under VRAM-first, `PhysicalTiles` instead uses
+    // write/read-quiescence + sticky taint + per-tick pacing.
     let want_seen = pass && !pressed && moves() && seen_moves();
     let mut retires = if vram_first { VF_RETIRES } else { RETIRES };
+    let mut tile_retires = RETIRES;
     let busy_now = BUSY_TICKS.load(Ordering::Relaxed);
     for (id, paged) in active() {
         let combined = paged.combined.load(Ordering::Relaxed);
         let settled = busy_now.saturating_sub(paged.opened) >= NEVER;
         let settled_wc = vram_first && combined && busy_now.saturating_sub(paged.opened) >= VF_NEVER_WC;
         // Streaming tile pools are frequently populated by CPU worker threads,
-        // so require full warmup + probation to avoid CPU-touch demotion churn;
-        // committed GPU buffers/BVHs can promote more eagerly.
+        // so require full warmup + quiescence probation to avoid CPU-touch
+        // demotion churn; committed GPU buffers/BVHs can promote more eagerly.
         let is_tiles = paged.kind == vram_policy::PoolKind::PhysicalTiles;
         let warm_threshold = if vram_first && !is_tiles { 1 } else { WARM };
         let probation = if vram_first && !is_tiles {
             VF_PROBATION
+        } else if vram_first && is_tiles && quiesce_ticks != 0 {
+            quiesce_ticks.max(PROBATION)
         } else {
             PROBATION
         };
@@ -888,11 +1063,46 @@ fn tick(ticks: u64, budget: &mut usize) {
                 continue;
             }
             let hits = paged.hits[index].load(Ordering::Relaxed);
-            if age > 1 || hits < warm_threshold {
+            let heated_ready = age <= 1 && hits >= warm_threshold;
+            if vram_first && is_tiles && is_tile_sticky_tainted(paged, index) {
+                if pass
+                    && (heated_ready
+                        || (quiesce_ticks != 0 && !combined && seen_untouched(paged, index)))
+                {
+                    vram_policy::note_taint_skip(1);
+                }
+                continue;
+            }
+            if !heated_ready {
                 if flags & RETIRED != 0 && age >= COLD {
                     paged.flags[index].fetch_and(!RETIRED, Ordering::AcqRel);
                 }
-                if want_seen
+                if vram_first && is_tiles && !combined && quiesce_ticks != 0 {
+                    if flags & (CROWDED | RETIRED) == 0
+                        && (flags & STRIKES) >> 4 < SETTLED
+                        && seen_untouched(paged, index)
+                    {
+                        let quiet = paged.quiet[index].load(Ordering::Relaxed);
+                        if quiet != 0 {
+                            paged.quiet[index].store(quiet - 1, Ordering::Relaxed);
+                            if pass && paged.taint[index].load(Ordering::Relaxed) != 0 {
+                                vram_policy::note_taint_skip(1);
+                            }
+                        } else if advance_quiesce(paged, index, quiesce_ticks)
+                            && pass
+                            && !pressed
+                            && moves()
+                        {
+                            quiescent.push(Move {
+                                id,
+                                index,
+                                weight: paged.quiesce[index].load(Ordering::Relaxed),
+                            });
+                        }
+                    } else {
+                        reset_quiesce(paged, index);
+                    }
+                } else if want_seen
                     && !combined
                     && seen.len() < *budget
                     && flags & (CROWDED | RETIRED | STRIKES) == 0
@@ -922,11 +1132,23 @@ fn tick(ticks: u64, budget: &mut usize) {
                 }
                 if quiet != 0 {
                     paged.quiet[index].store(quiet - 1, Ordering::Relaxed);
+                    if vram_first
+                        && is_tiles
+                        && pass
+                        && paged.taint[index].load(Ordering::Relaxed) != 0
+                    {
+                        vram_policy::note_taint_skip(1);
+                    }
                     continue;
                 }
                 if real {
-                    if retires != 0 && flags & STRIKES != STRIKES && moves() {
-                        retires -= 1;
+                    let budget_retires = if vram_first && is_tiles {
+                        &mut tile_retires
+                    } else {
+                        &mut retires
+                    };
+                    if *budget_retires != 0 && flags & STRIKES != STRIKES && moves() {
+                        *budget_retires -= 1;
                         let views: Vec<usize> = paged.views_of(index).collect();
                         if views.iter().all(|&view| {
                             lazy::state(view) != lazy::Kind::Real || crate::watch::retire(view)
@@ -963,13 +1185,13 @@ fn tick(ticks: u64, budget: &mut usize) {
         return;
     }
     let mut remaining = *budget;
-    let mut plan: Vec<(Vec<(usize, usize, usize)>, bool, usize)> = Vec::new();
+    let mut plan: Vec<(Vec<(usize, usize, usize)>, bool, usize, bool)> = Vec::new();
     let mut planned =
         |moves: Vec<Move>, most: usize, card: bool, what: usize, budget: &mut usize| {
             let runs = runs(moves, most.min(*budget));
             let pages: usize = runs.iter().map(|run| run.2).sum();
             *budget = budget.saturating_sub(pages);
-            plan.push((runs, card, what));
+            plan.push((runs, card, what, false));
             pages as u64
         };
     let mut freed = 0;
@@ -1017,7 +1239,7 @@ fn tick(ticks: u64, budget: &mut usize) {
                 .saturating_sub(VF_RESERVE)
                 .min(free.saturating_add(freed).saturating_sub(RESERVE))
         } else {
-            room.saturating_sub(live)
+            room.saturating_sub(LIVE_VRAM.load(Ordering::Relaxed))
                 .min((free + freed).saturating_sub(RESERVE))
         };
         let mut most = (space / K64 as u64) as usize;
@@ -1048,19 +1270,36 @@ fn tick(ticks: u64, budget: &mut usize) {
         }
         let held_back = up.len().saturating_sub(most) as u64;
         COUNTS[HELD_BACK].store(held_back, Ordering::Relaxed);
-        if vram_first && held_back != 0 {
-            vram_policy::note_gtt_fallback(held_back);
+        if vram_first {
+            vram_policy::set_held_back(held_back);
         }
         let warm = planned(up, most, true, UP, &mut remaining) as usize;
-        let left = most.saturating_sub(warm);
+        let mut left = most.saturating_sub(warm);
+        let q_runs = if vram_first && !quiescent.is_empty() {
+            let (q_runs, deferred) = plan_quiescent_promotions(
+                quiescent,
+                vram_policy::tile_promote_cap_pages(),
+                left,
+                &mut remaining,
+            );
+            vram_policy::note_paced_deferral(deferred as u64);
+            let q_pages: usize = q_runs.iter().map(|r| r.2).sum();
+            left = left.saturating_sub(q_pages);
+            q_runs
+        } else {
+            Vec::new()
+        };
         if !seen.is_empty() && left != 0 && remaining != 0 {
             planned(seen, left, true, UP_SEEN, &mut remaining);
+        }
+        if !q_runs.is_empty() {
+            plan.push((q_runs, true, UP_SEEN, true));
         }
     }
     let started = Instant::now();
     let moving_before = COUNTS[MOVE_MICROS].load(Ordering::Relaxed);
     let quick_before = COUNTS[QUICK_RETURN].load(Ordering::Relaxed);
-    for (runs, card, _) in &plan {
+    for (runs, card, _, _) in &plan {
         for &(id, first, n) in runs {
             let Some(paged) = by_id(id) else {
                 continue;
@@ -1094,7 +1333,7 @@ fn tick(ticks: u64, budget: &mut usize) {
     let mut race_touched = false;
     let pass_ms = crate::host::now_ms() + 1;
     let moving = lazy::moving();
-    for (runs, card, what) in plan {
+    for (runs, card, what, is_quiescent) in plan {
         for (id, first, n) in runs {
             let Some(paged) = by_id(id) else {
                 continue;
@@ -1106,6 +1345,8 @@ fn tick(ticks: u64, budget: &mut usize) {
             count(what, n as u64);
             if what == DOWN_TOUCHED {
                 vram_policy::note_cpu_read_demotion(n as u64);
+            } else if card && is_quiescent {
+                vram_policy::note_quiescent_promotion(n as u64);
             }
             for index in first..first + n {
                 if card {
@@ -1119,7 +1360,9 @@ fn tick(ticks: u64, budget: &mut usize) {
                     vram_policy::note_promotion(page_heat_class(paged, index), 1);
                 } else {
                     returned(paged, index, pass_ms, what == DOWN_TOUCHED);
-                    if what == DOWN_TOUCHED {
+                    if what == DOWN_TOUCHED
+                        && !(vram_first && record_tile_demotion(paged, index, taint_mode))
+                    {
                         strike(paged, index);
                     }
                 }
@@ -1132,7 +1375,9 @@ fn tick(ticks: u64, budget: &mut usize) {
                         vram_policy::note_cpu_read_demotion(1);
                         race_touched = true;
                         returned(paged, index, pass_ms, true);
-                        strike(paged, index);
+                        if !(vram_first && record_tile_demotion(paged, index, taint_mode)) {
+                            strike(paged, index);
+                        }
                     }
                 }
             }
@@ -1254,6 +1499,146 @@ mod tests {
         for origin in [OPENED, UNTOUCHED, WATCHED, COMBINED] {
             assert_eq!((origin | HEATED_UP) & ORIGIN, origin);
         }
+    }
+
+    fn test_paged(pages: usize, kind: vram_policy::PoolKind) -> Paged {
+        let bytes_of = |n: usize| {
+            (0..n)
+                .map(|_| AtomicU8::new(0))
+                .collect::<Box<[AtomicU8]>>()
+        };
+        Paged {
+            window: 0,
+            bytes: (pages * K64) as u64,
+            opened: 0,
+            kind,
+            combined: AtomicBool::new(false),
+            age: (0..pages).map(|_| AtomicU8::new(u8::MAX)).collect(),
+            hits: bytes_of(pages),
+            flags: bytes_of(pages),
+            quiet: bytes_of(pages),
+            taint: bytes_of(pages),
+            quiesce: bytes_of(pages),
+            class: bytes_of(pages),
+            promoted: (0..pages).map(|_| AtomicU64::new(0)).collect(),
+            views: (0..pages * VIEWS).map(|_| AtomicU32::new(0)).collect(),
+            note: bytes_of(pages),
+        }
+    }
+
+    #[test]
+    fn sticky_taint_blocks_repromotion_and_backoff_steps_exponentially() {
+        let tile = test_paged(4, vram_policy::PoolKind::PhysicalTiles);
+        // Sticky mode taints permanently on first CPU-read demotion.
+        assert!(!is_tile_sticky_tainted(&tile, 0));
+        assert!(record_tile_demotion(&tile, 0, vram_policy::TileTaintMode::Sticky));
+        assert!(is_tile_sticky_tainted(&tile, 0));
+        assert_eq!(tile.taint[0].load(Ordering::Relaxed), TAINT_STICKY);
+
+        // Backoff mode steps 10 -> 40 -> 160 -> permanent.
+        assert!(record_tile_demotion(&tile, 1, vram_policy::TileTaintMode::Backoff));
+        assert!(!is_tile_sticky_tainted(&tile, 1));
+        assert_eq!(tile.quiet[1].load(Ordering::Relaxed), 10);
+
+        assert!(record_tile_demotion(&tile, 1, vram_policy::TileTaintMode::Backoff));
+        assert!(!is_tile_sticky_tainted(&tile, 1));
+        assert_eq!(tile.quiet[1].load(Ordering::Relaxed), 40);
+
+        assert!(record_tile_demotion(&tile, 1, vram_policy::TileTaintMode::Backoff));
+        assert!(!is_tile_sticky_tainted(&tile, 1));
+        assert_eq!(tile.quiet[1].load(Ordering::Relaxed), 160);
+
+        assert!(record_tile_demotion(&tile, 1, vram_policy::TileTaintMode::Backoff));
+        assert!(is_tile_sticky_tainted(&tile, 1));
+        assert_eq!(tile.quiet[1].load(Ordering::Relaxed), 0);
+
+        // Off mode defers to legacy strike; non-tile pools are untouched.
+        assert!(!record_tile_demotion(&tile, 2, vram_policy::TileTaintMode::Off));
+        assert!(!is_tile_sticky_tainted(&tile, 2));
+        let buf = test_paged(1, vram_policy::PoolKind::CommittedBuffers);
+        assert!(!record_tile_demotion(&buf, 0, vram_policy::TileTaintMode::Sticky));
+        assert!(!is_tile_sticky_tainted(&buf, 0));
+
+        // Clean up global tainted count for test isolation.
+        clear_tile_state(&tile, 0);
+        clear_tile_state(&tile, 1);
+    }
+
+    #[test]
+    fn tile_taint_clears_on_unmap_remap_and_pool_free() {
+        let tile = test_paged(2, vram_policy::PoolKind::PhysicalTiles);
+        tile.flags[0].store(ON_CARD | RETIRED | TOUCHED | 0x30, Ordering::Relaxed);
+        tile.class[0].store(CLASS_BUF, Ordering::Relaxed);
+        tile.quiesce[0].store(12, Ordering::Relaxed);
+        assert!(record_tile_demotion(&tile, 0, vram_policy::TileTaintMode::Sticky));
+        assert!(is_tile_sticky_tainted(&tile, 0));
+
+        // Unmap/remap reset clears taint, quiescence, strikes, and class while preserving ON_CARD.
+        clear_tile_state(&tile, 0);
+        assert!(!is_tile_sticky_tainted(&tile, 0));
+        assert_eq!(tile.taint[0].load(Ordering::Relaxed), 0);
+        assert_eq!(tile.quiesce[0].load(Ordering::Relaxed), 0);
+        assert_eq!(tile.quiet[0].load(Ordering::Relaxed), 0);
+        assert_eq!(tile.class[0].load(Ordering::Relaxed), 0);
+        assert_eq!(tile.flags[0].load(Ordering::Relaxed), ON_CARD);
+    }
+
+    #[test]
+    fn quiescence_countdown_resets_on_cpu_write_or_touch() {
+        let tile = test_paged(1, vram_policy::PoolKind::PhysicalTiles);
+        assert!(!advance_quiesce(&tile, 0, 3));
+        assert!(!advance_quiesce(&tile, 0, 3));
+        // CPU write/read/touch resets countdown before reaching threshold.
+        reset_quiesce(&tile, 0);
+        assert_eq!(tile.quiesce[0].load(Ordering::Relaxed), 0);
+        assert!(!advance_quiesce(&tile, 0, 3));
+        assert!(!advance_quiesce(&tile, 0, 3));
+        assert!(advance_quiesce(&tile, 0, 3));
+    }
+
+    #[test]
+    fn per_tick_promotion_cap_enforces_limit_and_counts_deferrals() {
+        let moves: Vec<Move> = (0..10)
+            .map(|i| Move {
+                id: 0,
+                index: i,
+                weight: 15 + i as u8,
+            })
+            .collect();
+        let mut remaining = 64;
+        let (planned, deferred) = plan_quiescent_promotions(moves, 4, 100, &mut remaining);
+        let promoted: usize = planned.iter().map(|r| r.2).sum();
+        assert_eq!(promoted, 4);
+        assert_eq!(deferred, 6);
+        assert_eq!(remaining, 60);
+        // Highest-quiescence pages (indices 6..=9) were selected and coalesced.
+        assert_eq!(planned, vec![(0, 6, 4)]);
+
+        // When space is tighter than cap, space wins.
+        let moves2: Vec<Move> = (0..5)
+            .map(|i| Move {
+                id: 1,
+                index: i,
+                weight: 20,
+            })
+            .collect();
+        let (planned2, deferred2) = plan_quiescent_promotions(moves2, 16, 2, &mut remaining);
+        let promoted2: usize = planned2.iter().map(|r| r.2).sum();
+        assert_eq!(promoted2, 2);
+        assert_eq!(deferred2, 3);
+        assert_eq!(remaining, 58);
+    }
+
+    #[test]
+    fn tile_heat_class_attributes_tiles_separately_from_buffers() {
+        let tile = test_paged(2, vram_policy::PoolKind::PhysicalTiles);
+        tile.class[0].store(CLASS_BUF, Ordering::Relaxed);
+        tile.class[1].store(CLASS_BVH, Ordering::Relaxed);
+        assert_eq!(page_heat_class(&tile, 0), vram_policy::HeatClass::Tile);
+        assert_eq!(page_heat_class(&tile, 1), vram_policy::HeatClass::Bvh);
+
+        let buf = test_paged(1, vram_policy::PoolKind::CommittedBuffers);
+        assert_eq!(page_heat_class(&buf, 0), vram_policy::HeatClass::Buffer);
     }
 }
 

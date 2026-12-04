@@ -71,19 +71,19 @@ index 39e4b0b..49032ae 100644
      }
  }
  
-+static bool victory_vram_first_enabled(void)
++static bool victory_env_is(const char *name, const char *a, const char *b, const char *c, const char *d)
 +{
-+    char env[16];
-+    return vkd3d_get_env_var("VICTORY_VRAM_FIRST", env, sizeof(env)) &&
-+            (strcmp(env, "1") == 0 || strcmp(env, "true") == 0 || strcmp(env, "on") == 0);
++    char env[16], *p = env, *e, *q;
++    if (!vkd3d_get_env_var(name, env, sizeof(env)))
++        return false;
++    while (*p == ' ' || *p == '\t') p++;
++    for (e = p + strlen(p); e > p && (e[-1] == ' ' || e[-1] == '\t'); e--) e[-1] = '\0';
++    for (q = p; *q; q++) if (*q >= 'A' && *q <= 'Z') *q += 'a' - 'A';
++    return strcmp(p, a) == 0 || strcmp(p, b) == 0 || strcmp(p, c) == 0 || strcmp(p, d) == 0;
 +}
-+
-+static bool victory_vram_rebar_disabled(void)
-+{
-+    char env[16];
-+    return vkd3d_get_env_var("VICTORY_VRAM_REBAR", env, sizeof(env)) &&
-+            (strcmp(env, "0") == 0 || strcmp(env, "false") == 0 || strcmp(env, "off") == 0);
-+}
++/* Match Rust `parse_bool_env` (`1|true|on|yes` and `0|false|off|no`). */
++static bool victory_vram_first_enabled(void) { return victory_env_is("VICTORY_VRAM_FIRST", "1", "true", "on", "yes"); }
++static bool victory_vram_rebar_disabled(void) { return victory_env_is("VICTORY_VRAM_REBAR", "0", "false", "off", "no"); }
 +
  static VkMemoryPropertyFlags vkd3d_memory_info_upload_hvv_memory_properties(
          const struct vkd3d_memory_topology *topology, const struct d3d12_device *device, bool is_hvv_use_allowed)

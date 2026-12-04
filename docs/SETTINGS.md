@@ -74,10 +74,13 @@ Set `VICTORY_GAMERTAG` in `run.conf` to change the local display name returned b
 | `VICTORY_RAM_GUARD_STALL` | `40` | 0, 20, 30, 40, 50 | With the guard on: RAM-pressure `full` percentage over 10 s that stops the run; 0 turns this off |
 | `KEEP_FREE` | `8192` | 2048, 4096, 8192, 12288 | MiB of RAM left to the system. 2048 by default on hosts with 18 GiB or less |
 | `VICTORY_TILE_HEAP_MB` | unset | 3977, 4500, 5000, 5500 | Series X streaming heap in MiB (the title's own is 6236). 3977 is Series S's size: much less pinned RAM, for PCs with 16 GB. Series X may stream more and count on the larger heap, so it can show late or blurry textures or other issues. See [16 GB of RAM](../README.md#16-gb-of-ram) |
-| `VICTORY_VRAM_FIRST` | `0` | 0, 1 | Experimental VRAM-first residency policy for ReBAR GPUs (`0`: exact baseline behavior; `1`: dynamic VRAM budget, paged committed GPU buffers, aggressive hot-page promotion, cold WC reclamation, and texture-source GTT deduplication) |
+| `VICTORY_VRAM_FIRST` | `0` | 0, 1 | Experimental VRAM-first residency policy for Linux + AMD RADV ReBAR GPUs (`0`: exact baseline behavior; `1`: dynamic VRAM budget, paged committed GPU buffers, sticky tile taint + quiescence promotion, cold WC reclamation, and texture-source GTT deduplication; safely falls back on native Windows, NVIDIA, and WARP where `um` is inactive) |
 | `VICTORY_VRAM_BUDGET_MB` | auto | 8192, 12288, 13500, 13808, 14000 | Hard VRAM budget cap in MiB when `VICTORY_VRAM_FIRST=1` (defaults to total VRAM minus 2,560 MiB, capped at 13,824 MiB) |
 | `VICTORY_VRAM_CLASSES` | `all` | comma-list or bitmask | Resource classes enabled under `VICTORY_VRAM_FIRST=1`: `tiles`, `textures`, `rt`, `bvh`, `buffers` (or `all` / `none` / `0x1f`) |
 | `VICTORY_VRAM_REBAR` | `1` | 0, 1 | Under `VICTORY_VRAM_FIRST=1`: `1` allows direct ReBAR CPU-visible VRAM pools and expanded `vkd3d-proton` upload heaps; `0` starts pools in GTT and migrates GPU-hot pages via SDMA |
+| `VICTORY_TILE_TAINT` | `sticky` | `sticky`, `backoff`, `off` | Under `VICTORY_VRAM_FIRST=1`: CPU-read demotion policy for `PhysicalTiles` (`sticky`: never re-promote until unmap/remap/free; `backoff`: `10 -> 40 -> 160 -> permanent`; `off`: legacy strikes) |
+| `VICTORY_TILE_QUIESCE_TICKS` | `15` | 0–250 | Under `VICTORY_VRAM_FIRST=1`: `200 ms` ticks a `PhysicalTiles` page must remain CPU-write/read-quiet before quiescent VRAM promotion (`15` = 3.0 s; `0` disables unheated quiescent promotion) |
+| `VICTORY_TILE_PROMOTE_CAP_MB` | `16` | 1–512 | Under `VICTORY_VRAM_FIRST=1`: max MiB of quiescent `PhysicalTiles` promoted per `200 ms` tick to protect 1% lows |
 | `VICTORY_VRAM_STATS` | `0` | 0, 1 | Logs periodic tier/class VRAM vs. GTT residency telemetry (every 10 s, even with `VICTORY_LOG=off`) and shows fallback/demotion counters in the F3 HUD |
 
 `VICTORY_CARD_PULL`:

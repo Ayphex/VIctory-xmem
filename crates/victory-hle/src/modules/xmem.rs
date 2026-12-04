@@ -278,7 +278,9 @@ fn unback(at: usize) {
     let Some((size, id)) = BACKED.lock().unwrap_or_else(|e| e.into_inner()).remove(&at) else {
         return;
     };
-    victory_gpu::um::lazy::unregister_committed(at, size);
+    if victory_gpu::um::vram_policy::has(victory_gpu::um::vram_policy::VramClasses::BUFFERS) {
+        victory_gpu::um::lazy::unregister_committed(at, size);
+    }
     victory_gpu::um::unalias(at, size);
     victory_gpu::um::pool_gone(id);
 }
