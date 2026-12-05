@@ -125,6 +125,8 @@ pub(crate) struct OptFlags {
     pub(crate) narrow: bool,
     pub(crate) dirty: bool,
     pub(crate) join: bool,
+    /// Narrow/elide the full-GPU `place_copy`/`place_source` barriers (C6a.5).
+    pub(crate) place: bool,
 }
 
 impl OptFlags {
@@ -133,6 +135,7 @@ impl OptFlags {
         narrow: false,
         dirty: false,
         join: false,
+        place: false,
     };
 
     pub(crate) const ALL: Self = Self {
@@ -140,10 +143,11 @@ impl OptFlags {
         narrow: true,
         dirty: true,
         join: true,
+        place: true,
     };
 
     pub(crate) fn any(self) -> bool {
-        self.war || self.narrow || self.dirty || self.join
+        self.war || self.narrow || self.dirty || self.join || self.place
     }
 
     pub(crate) fn parse_mask(raw: &str) -> Self {
@@ -154,6 +158,7 @@ impl OptFlags {
                 "narrow" => flags.narrow = true,
                 "dirty" => flags.dirty = true,
                 "join" => flags.join = true,
+                "place" => flags.place = true,
                 "all" => return Self::ALL,
                 "none" | "" => {}
                 other => {
@@ -168,7 +173,7 @@ impl OptFlags {
         if !self.any() {
             return "off".into();
         }
-        let mut parts = Vec::with_capacity(4);
+        let mut parts = Vec::with_capacity(5);
         if self.war {
             parts.push("war");
         }
@@ -180,6 +185,9 @@ impl OptFlags {
         }
         if self.join {
             parts.push("join");
+        }
+        if self.place {
+            parts.push("place");
         }
         parts.join(",")
     }
@@ -1116,6 +1124,154 @@ pub(crate) fn plan_barrier(asked: Asked, opts: OptFlags, dirty: &DirtyTracker) -
     })
 }
 
+/// All stage bits in `S_*` encoding, used to widen a `DIRTY_*` producer mask
+/// back to an `S_*` sync mask via [`DirtyTracker::intersect_stages`].
+const S_ALL_STAGES: u8 = S_COMPUTE | S_VERTEX | S_PIXEL | S_DRAW_FIXED | S_INDIRECT | S_COPY;
+
+/// Plan the (narrowed / elided) barrier that must precede a placed buffer copy
+/// (`place_copy` / `place_source`), or `None` to elide it entirely (C6a.5).
+///
+/// `need_war` is true for `place_copy` (the destination is a guest buffer that
+/// prior stages may have read) and false for `place_source` (the `between`
+/// scratch buffer is freshly allocated and the source is only read — RAR is not
+/// a hazard).
+///
+/// Only the `DIRTY_COPY` consumer slots are ever cleared; every non-`COPY`
+/// consumer slot (compute, draws, indirect, RT/DS) is left untouched.
+#[cfg(windows)]
+pub(crate) fn plan_place_pre_copy(
+    dirty: &DirtyTracker,
+    need_war: bool,
+    opts: OptFlags,
+) -> Option<D3D12_GLOBAL_BARRIER> {
+    let state = dirty.0.load(Ordering::Relaxed);
+    let (dirty_w, dirty_r) = if opts.dirty {
+        (
+            DirtyTracker::dirty_producers_for_writes(state, S_COPY, MA_COPY_SRC | MA_COPY_DST),
+            if need_war {
+                DirtyTracker::dirty_producers_for_reads(state, S_COPY)
+            } else {
+                0
+            },
+        )
+    } else {
+        (DIRTY_WRITERS, if need_war { DIRTY_READERS } else { 0 })
+    };
+    // Case 0: nothing dirty for the copy consumer -> elide.
+    if dirty_w == 0 && dirty_r == 0 {
+        return None;
+    }
+    let copy_after_stages: u8 = S_COPY;
+    let copy_after_acc: u16 = MA_COPY_SRC | MA_COPY_DST;
+    let barrier = if dirty_w == 0 {
+        // Case 1: pure WAR (execution-only; the copy overwrites what readers read).
+        let war_stages = DirtyTracker::intersect_stages(S_ALL_STAGES, dirty_r);
+        let sync_before = stages_to_d3d12_sync(war_stages);
+        let (access_before, access_after) = if opts.war {
+            (ACCESS_NO_ACCESS, ACCESS_NO_ACCESS)
+        } else {
+            let ab = if sync_before == SYNC_ALL {
+                ACCESS_COMMON
+            } else {
+                ACCESS_NO_ACCESS
+            };
+            (ab, ACCESS_COPY_SOURCE | ACCESS_COPY_DEST)
+        };
+        dirty.clear_reads(war_stages, copy_after_stages);
+        D3D12_GLOBAL_BARRIER {
+            SyncBefore: D3D12_BARRIER_SYNC(sync_before as i32),
+            SyncAfter: D3D12_BARRIER_SYNC_COPY,
+            AccessBefore: D3D12_BARRIER_ACCESS(access_before as i32),
+            AccessAfter: D3D12_BARRIER_ACCESS(access_after as i32),
+        }
+    } else {
+        // Case 2: RAW / WAW (+ optional WAR) — flush the dirty writers first.
+        let emit_before = DirtyTracker::intersect_stages(S_ALL_STAGES, dirty_w)
+            | DirtyTracker::intersect_stages(S_ALL_STAGES, dirty_r);
+        let sync_before = stages_to_d3d12_sync(emit_before);
+        // Full write-access request; `encode_d3d12_access_before` drops bits whose
+        // producer stage is absent from `emit_before`, keeping per-stage
+        // compatibility (UAV for compute/draw, COPY_DEST for copy, RT/DS for draw).
+        let all_write_acc: u8 = MB_UAV | MB_COPY_DEST | MB_RT_DS;
+        let (access_before, _adj) = encode_d3d12_access_before(all_write_acc, emit_before);
+        dirty.clear_reads(emit_before, copy_after_stages);
+        dirty.clear_writes(emit_before, copy_after_stages, all_write_acc, copy_after_acc);
+        D3D12_GLOBAL_BARRIER {
+            SyncBefore: D3D12_BARRIER_SYNC(sync_before as i32),
+            SyncAfter: D3D12_BARRIER_SYNC_COPY,
+            AccessBefore: D3D12_BARRIER_ACCESS(access_before as i32),
+            AccessAfter: D3D12_BARRIER_ACCESS((ACCESS_COPY_SOURCE | ACCESS_COPY_DEST) as i32),
+        }
+    };
+    Some(barrier)
+}
+
+/// Constant barrier for the `place_copy` alias split (`src -> between`, then
+/// `between -> dst`): the second copy must wait for the first's write.
+#[cfg(windows)]
+pub(crate) fn place_mid_copy_barrier() -> D3D12_GLOBAL_BARRIER {
+    D3D12_GLOBAL_BARRIER {
+        SyncBefore: D3D12_BARRIER_SYNC_COPY,
+        SyncAfter: D3D12_BARRIER_SYNC_COPY,
+        AccessBefore: D3D12_BARRIER_ACCESS_COPY_DEST,
+        AccessAfter: D3D12_BARRIER_ACCESS_COPY_SOURCE | D3D12_BARRIER_ACCESS_COPY_DEST,
+    }
+}
+
+/// Constant barrier for `place_source`: the only consumer of the freshly
+/// allocated `between` buffer is the immediately following `CopyTextureRegion`.
+#[cfg(windows)]
+pub(crate) fn place_post_source_barrier() -> D3D12_GLOBAL_BARRIER {
+    D3D12_GLOBAL_BARRIER {
+        SyncBefore: D3D12_BARRIER_SYNC_COPY,
+        SyncAfter: D3D12_BARRIER_SYNC_COPY,
+        AccessBefore: D3D12_BARRIER_ACCESS_COPY_DEST,
+        AccessAfter: D3D12_BARRIER_ACCESS_COPY_SOURCE,
+    }
+}
+
+/// Narrowed post-copy barrier for `place_copy`: strictly buffer-only. It never
+/// flushes PS/CS/VS/RT/DS and never invalidates RT/DS caches.
+///
+/// Clears `DIRTY_COPY` from every buffer-capable consumer slot while preserving
+/// any pre-existing `DIRTY_COPY` on the draw-UAV (RT/DS) consumer slot.
+#[cfg(windows)]
+pub(crate) fn plan_place_post_copy(dirty: &DirtyTracker) -> D3D12_GLOBAL_BARRIER {
+    // Write consumer slots to clear: COMPUTE_SRV(0), COMPUTE_UAV(4), DRAWS_SRV(8),
+    // INDIRECT(16), COPY(20) — preserving DRAWS_UAV(12) (the RT/DS draw slot).
+    // Read consumer slots to clear: COMPUTE(24), INDIRECT(32), COPY(36) —
+    // preserving DRAWS(28).
+    const COPY_BIT: u64 = 0x8; // DIRTY_COPY is the high bit of each nibble.
+    let mut clear = 0u64;
+    for shift in [0u32, 4, 8, 16, 20] {
+        clear |= COPY_BIT << shift;
+    }
+    for shift in [24u32, 32, 36] {
+        clear |= COPY_BIT << shift;
+    }
+    dirty.0.fetch_and(!clear, Ordering::Relaxed);
+
+    let sync_after = D3D12_BARRIER_SYNC_ALL_SHADING
+        | D3D12_BARRIER_SYNC_INDEX_INPUT
+        | D3D12_BARRIER_SYNC_EXECUTE_INDIRECT
+        | D3D12_BARRIER_SYNC_COPY
+        | D3D12_BARRIER_SYNC_CLEAR_UNORDERED_ACCESS_VIEW;
+    let access_after = D3D12_BARRIER_ACCESS_VERTEX_BUFFER
+        | D3D12_BARRIER_ACCESS_CONSTANT_BUFFER
+        | D3D12_BARRIER_ACCESS_INDEX_BUFFER
+        | D3D12_BARRIER_ACCESS_SHADER_RESOURCE
+        | D3D12_BARRIER_ACCESS_UNORDERED_ACCESS
+        | D3D12_BARRIER_ACCESS_INDIRECT_ARGUMENT
+        | D3D12_BARRIER_ACCESS_COPY_SOURCE
+        | D3D12_BARRIER_ACCESS_COPY_DEST;
+    D3D12_GLOBAL_BARRIER {
+        SyncBefore: D3D12_BARRIER_SYNC_COPY,
+        SyncAfter: sync_after,
+        AccessBefore: D3D12_BARRIER_ACCESS_COPY_DEST,
+        AccessAfter: access_after,
+    }
+}
+
 #[cfg(windows)]
 pub(crate) fn precise() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
@@ -1190,7 +1346,12 @@ pub(crate) unsafe fn record(list: &ID3D12GraphicsCommandList7, barrier: &D3D12_G
 //   9: rec.rs ResourceBarrier calls emitted
 //  10: rec.rs adjacent duplicate UAV/global barriers deduplicated
 //  11: place.rs joined-part wait_for_all barriers
-static OPT_STATS: [AtomicU64; 12] = [const { AtomicU64::new(0) }; 12];
+//  12: place.rs C6a.5 pre-copy barriers emitted
+//  13: place.rs C6a.5 pre-copy barriers elided
+//  14: place.rs C6a.5 mid-copy (alias split) barriers emitted
+//  15: place.rs C6a.5 post-copy barriers emitted
+//  16: place.rs C6a.5 post-source barriers emitted
+static OPT_STATS: [AtomicU64; 17] = [const { AtomicU64::new(0) }; 17];
 static STATS_FRAMES: AtomicU64 = AtomicU64::new(0);
 
 #[inline]
@@ -1273,6 +1434,46 @@ pub(crate) fn record_place_joined() {
 }
 
 #[cfg(windows)]
+#[inline]
+pub(crate) fn record_place_pre_emit() {
+    if stats_enabled() {
+        OPT_STATS[12].fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+#[cfg(windows)]
+#[inline]
+pub(crate) fn record_place_pre_elide() {
+    if stats_enabled() {
+        OPT_STATS[13].fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+#[cfg(windows)]
+#[inline]
+pub(crate) fn record_place_mid() {
+    if stats_enabled() {
+        OPT_STATS[14].fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+#[cfg(windows)]
+#[inline]
+pub(crate) fn record_place_post_copy() {
+    if stats_enabled() {
+        OPT_STATS[15].fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+#[cfg(windows)]
+#[inline]
+pub(crate) fn record_place_post_src() {
+    if stats_enabled() {
+        OPT_STATS[16].fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+#[cfg(windows)]
 pub(crate) fn barrier_opt_line(frames: f64, emit: bool) {
     if !stats_enabled() {
         return;
@@ -1288,7 +1489,7 @@ pub(crate) fn barrier_opt_line(frames: f64, emit: bool) {
     }
     let c = OPT_STATS.each_ref().map(|a| a.swap(0, Ordering::Relaxed) as f64 / f);
     let line = format!(
-        "mode={} total={:.1} emitted={:.1} noop={:.1} war_exec={:.1} narrow_before={:.1} narrow_after={:.1} elided={:.1} uav_null_elim={:.1} rec={:.1}->{:.1}(dedup={:.1}) place_joined={:.1}",
+        "mode={} total={:.1} emitted={:.1} noop={:.1} war_exec={:.1} narrow_before={:.1} narrow_after={:.1} elided={:.1} uav_null_elim={:.1} rec={:.1}->{:.1}(dedup={:.1}) place_joined={:.1} place_opt=pre:{:.1}(elide={:.1}) mid:{:.1} post_copy:{:.1} post_src:{:.1}",
         opt_flags().format(),
         c[0],
         c[1],
@@ -1302,6 +1503,11 @@ pub(crate) fn barrier_opt_line(frames: f64, emit: bool) {
         c[9],
         c[10],
         c[11],
+        c[12],
+        c[13],
+        c[14],
+        c[15],
+        c[16],
     );
     if tracing::enabled!(tracing::Level::INFO) {
         tracing::info!("[barrier-opt] {line}");
@@ -1453,7 +1659,8 @@ mod tests {
                 war: true,
                 narrow: true,
                 dirty: false,
-                join: false
+                join: false,
+                place: false
             }
         );
         assert_eq!(
@@ -1462,11 +1669,16 @@ mod tests {
                 war: true,
                 narrow: true,
                 dirty: true,
-                join: false
+                join: false,
+                place: false
             }
         );
         assert_eq!(OptFlags::parse_mask("all"), OptFlags::ALL);
-        assert_eq!(OptFlags::parse_mask("war,narrow,dirty,join"), OptFlags::ALL);
+        // C6a parity: the explicit 4-flag mask leaves `place` off.
+        let c6a = OptFlags::parse_mask("war,narrow,dirty,join");
+        assert_eq!(c6a.place, false);
+        assert_ne!(c6a, OptFlags::ALL);
+        assert_eq!(OptFlags::ALL.place, true);
     }
 
     #[test]
@@ -1521,6 +1733,7 @@ mod tests {
             narrow: true,
             dirty: false,
             join: false,
+            place: false,
         };
 
         // Pure WAR: buf SRV -> UAV
@@ -1642,6 +1855,7 @@ mod tests {
             narrow: true,
             dirty: false,
             join: false,
+            place: false,
         };
 
         // RAW: UAV -> SRV (COMPUTE -> COMPUTE)
@@ -1734,6 +1948,7 @@ mod tests {
             narrow: false,
             dirty: false,
             join: false,
+            place: false,
         };
         assert_eq!(plan_barrier(copy_srv, war_only, &dirty), BarrierPlan::LegacyUav);
     }
@@ -1746,6 +1961,7 @@ mod tests {
             narrow: true,
             dirty: true,
             join: false,
+            place: false,
         };
 
         let all_shading_uav_to_cs_srv = Asked::from_scopes(&[buf(
@@ -1942,5 +2158,119 @@ mod tests {
             }
             other => panic!("expected COPY->COMPUTE barrier after copy, got {other:?}"),
         }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn place_pre_copy_fresh_list_narrows_after_and_keeps_other_consumers_dirty() {
+        let dirty = DirtyTracker::new();
+        let opts = OptFlags::ALL;
+        let b = plan_place_pre_copy(&dirty, true, opts)
+            .expect("a fresh list must emit a pre-copy barrier");
+        assert_eq!(b.SyncAfter, D3D12_BARRIER_SYNC_COPY);
+        assert_eq!(
+            b.AccessAfter,
+            D3D12_BARRIER_ACCESS_COPY_SOURCE | D3D12_BARRIER_ACCESS_COPY_DEST
+        );
+        // The COPY pre-barrier must NOT have cleared the COMPUTE->PIXEL RAW dependency.
+        let compute_to_pixel = Asked::from_scopes(&[buf(
+            SYNC_COMPUTE_SHADING,
+            ACCESS_UNORDERED_ACCESS,
+            SYNC_PIXEL_SHADING,
+            ACCESS_SHADER_RESOURCE,
+        )]);
+        assert_ne!(
+            plan_barrier(compute_to_pixel, opts, &dirty),
+            BarrierPlan::Skip { elided: true }
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn place_pre_copy_elides_when_copy_clean() {
+        let dirty = DirtyTracker::new();
+        let opts = OptFlags::ALL;
+        assert!(plan_place_pre_copy(&dirty, true, opts).is_some());
+        // No intervening mark: the COPY consumer slots are now clean.
+        assert!(plan_place_pre_copy(&dirty, true, opts).is_none());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn place_pre_copy_pure_war_vs_source_rar() {
+        let dirty = DirtyTracker::new();
+        let opts = OptFlags::ALL;
+        // Clean the fresh tracker first.
+        let _ = plan_place_pre_copy(&dirty, true, opts);
+        assert!(plan_place_pre_copy(&dirty, true, opts).is_none());
+        // Compute read only (WAR producer), no write.
+        dirty.mark(0, DIRTY_COMPUTE);
+        let b = plan_place_pre_copy(&dirty, true, opts).expect("WAR pre-copy barrier");
+        assert_eq!(b.SyncBefore, D3D12_BARRIER_SYNC_COMPUTE_SHADING);
+        assert_eq!(b.SyncAfter, D3D12_BARRIER_SYNC_COPY);
+        assert_eq!(b.AccessBefore, D3D12_BARRIER_ACCESS_NO_ACCESS);
+        assert_eq!(b.AccessAfter, D3D12_BARRIER_ACCESS_NO_ACCESS);
+        // place_source (need_war = false): RAR is not a hazard -> elided.
+        dirty.mark(0, DIRTY_COMPUTE);
+        assert!(plan_place_pre_copy(&dirty, false, opts).is_none());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn place_post_copy_clears_buffer_consumers_preserves_rt_ds() {
+        let dirty = DirtyTracker::new();
+        let opts = OptFlags::ALL;
+        // Simulate an earlier CopyTextureRegion.
+        dirty.mark(DIRTY_COPY, DIRTY_COPY);
+        let b = plan_place_post_copy(&dirty);
+        assert_eq!(b.SyncBefore, D3D12_BARRIER_SYNC_COPY);
+        assert_eq!(b.AccessBefore, D3D12_BARRIER_ACCESS_COPY_DEST);
+        assert_eq!(
+            b.SyncAfter.0
+                & (D3D12_BARRIER_SYNC_RENDER_TARGET.0 | D3D12_BARRIER_SYNC_DEPTH_STENCIL.0),
+            0
+        );
+        assert_eq!(
+            b.AccessAfter.0
+                & (D3D12_BARRIER_ACCESS_RENDER_TARGET.0
+                    | D3D12_BARRIER_ACCESS_DEPTH_STENCIL_READ.0
+                    | D3D12_BARRIER_ACCESS_DEPTH_STENCIL_WRITE.0),
+            0
+        );
+        // COPY -> SHADER_RESOURCE (compute) is now elided.
+        let copy_srv = Asked::from_scopes(&[buf(
+            SYNC_COPY,
+            ACCESS_COPY_DEST,
+            SYNC_COMPUTE_SHADING,
+            ACCESS_SHADER_RESOURCE,
+        )]);
+        assert_eq!(
+            plan_barrier(copy_srv, opts, &dirty),
+            BarrierPlan::Skip { elided: true }
+        );
+        // COPY -> RENDER_TARGET is NOT elided (the draw-UAV / RT consumer slot is preserved).
+        let copy_rt = Asked::from_scopes(&[buf(
+            SYNC_COPY,
+            ACCESS_COPY_DEST,
+            SYNC_RENDER_TARGET,
+            ACCESS_RENDER_TARGET,
+        )]);
+        assert_ne!(
+            plan_barrier(copy_rt, opts, &dirty),
+            BarrierPlan::Skip { elided: true }
+        );
+    }
+
+    #[test]
+    fn place_opt_flag_mask_parsing() {
+        assert_eq!(OptFlags::parse_mask("war,narrow,dirty,join").place, false);
+        assert_eq!(
+            OptFlags::parse_mask("war,narrow,dirty,join,place").place,
+            true
+        );
+        assert_eq!(OptFlags::parse_mask("place").place, true);
+        assert_eq!(OptFlags::parse_mask("all").place, true);
+        assert_eq!(OptFlags::ALL.place, true);
+        assert_eq!(OptFlags::NONE.place, false);
     }
 }
