@@ -175,6 +175,7 @@ pub(super) unsafe fn wait_for_all(host: &Host, list: &ID3D12GraphicsCommandList)
     // SAFETY: the caller's.
     unsafe {
         if enhanced && let Ok(list) = list.cast::<ID3D12GraphicsCommandList7>() {
+            crate::waits::record_place_joined();
             let all = [D3D12_GLOBAL_BARRIER {
                 SyncBefore: D3D12_BARRIER_SYNC_ALL,
                 SyncAfter: D3D12_BARRIER_SYNC_ALL,
@@ -292,6 +293,7 @@ impl HostList {
             (None, None) => return false,
         }
         unsafe { wait_for_all(host, &self.list) };
+        self.mark_dirty(crate::waits::DIRTY_COPY, crate::waits::DIRTY_COPY);
         STATS[0].fetch_add(1, Ordering::Relaxed);
         STATS[1].fetch_add(len as u64, Ordering::Relaxed);
         to.gpu_writes(self, dst as u64, len as u64);
@@ -339,6 +341,7 @@ impl HostList {
             )]);
             wait_for_all(host, &self.list);
         }
+        self.mark_dirty(crate::waits::DIRTY_COPY, crate::waits::DIRTY_COPY);
         Some(between)
     }
 
